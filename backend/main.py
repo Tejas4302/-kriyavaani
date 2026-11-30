@@ -1,4 +1,5 @@
 import os
+import re
 from functools import lru_cache
 from time import perf_counter
 from fastapi import FastAPI, HTTPException
@@ -29,8 +30,15 @@ def health():
 def assets():
     return records("assets")
 
+def normalize_asset_id(value: str) -> str:
+    match = re.fullmatch(r"([A-Za-z]+)[\s_-]*([0-9]{1,2})", value.strip())
+    if not match:
+        raise HTTPException(400, "Invalid asset ID format")
+    return f"{match.group(1).upper()}-{int(match.group(2)):02d}"
+
 @app.get("/assets/{asset_id}")
 def asset_status(asset_id: str):
+    asset_id = normalize_asset_id(asset_id)
     ref = db().collection("assets").document(asset_id)
     doc = ref.get()
     if not doc.exists:
@@ -40,6 +48,7 @@ def asset_status(asset_id: str):
 @app.get("/assets/{asset_id}/context")
 def asset_context(asset_id: str):
     asset = asset_status(asset_id)
+    asset_id = asset["id"]
     return {"asset": asset,
             "history": [x for x in records("maintenance_history") if x["asset_id"] == asset_id],
             "sops": [x for x in records("sop_documents") if x["asset_type"] == asset["asset_type"]],
