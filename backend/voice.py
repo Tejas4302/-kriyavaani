@@ -45,12 +45,6 @@ async def voice(ws: WebSocket):
     except Exception:
         await ws.close(code=1008)
         return
-    language = auth.get("language", "auto")
-    languages = {"ta":"Tamil (தமிழ்)", "kn":"Kannada (ಕನ್ನಡ)", "hi":"Hindi (हिन्दी)", "en":"English"}
-    if language not in {*languages, "auto"}:
-        await ws.close(code=1008)
-        return
-    language_rule = ("Initial language preference: " + languages[language] + ". This is only a starting hint, not a permanent restriction. " if language != "auto" else "") + "On EVERY user turn, identify the language of the latest spoken utterance independently of previous turns. Respond in that language even if the preceding conversation was in a different language. An explicit request to switch languages overrides previous preferences. Do not translate the user into Kannada. Retain the asset, incident and tool context across language switches. If uncertain, ask which language the user prefers. "
     pending = {}
     client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT","kriyavaani-ai"),
         location=os.getenv("GOOGLE_CLOUD_LOCATION","us-central1"),
@@ -59,7 +53,7 @@ async def voice(ws: WebSocket):
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(), tools=[tool],
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore"))),
-        system_instruction="You are KriyaVaani, an industrial incident reporting assistant. " + language_rule + " Preserve code switching and technical identifiers. Tamil and Kannada are distinct languages; never substitute one for the other. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. For explicit requests to report or escalate an issue, call propose_escalation to draft it. Explain the operator must confirm using the displayed button. Never claim an escalation was submitted before confirmation. Never claim to create work orders or control equipment. Keep replies short.")
+        system_instruction="You are KriyaVaani, an industrial incident reporting assistant. Automatically follow the language of the latest spoken turn, not the language of earlier turns. Transcribe speech in its original language without translation. Never translate Tamil to Kannada or Kannada to Tamil. Switch immediately when the speaker switches, while retaining all asset and incident context. If the user asks in a mixed language, mirror that mix. Preserve code switching and technical identifiers. Tamil and Kannada are distinct languages; never substitute one for the other. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. For explicit requests to report or escalate an issue, call propose_escalation to draft it. Explain the operator must confirm using the displayed button. Never claim an escalation was submitted before confirmation. Never claim to create work orders or control equipment. Keep replies short.")
     try:
         async with client.aio.live.connect(model=os.getenv("GEMINI_LIVE_MODEL","gemini-3.8-live"),config=config) as session:
             await ws.send_json({"type":"ready"})
@@ -72,13 +66,6 @@ async def voice(ws: WebSocket):
                         if len(data["bytes"]) > 64000:
                             raise ValueError("Audio frame too large")
                         await session.send_realtime_input(audio=types.Blob(data=data["bytes"],mime_type="audio/pcm;rate=16000"))
-                    elif data.get("text", "").startswith("language:"):
-                        requested = data["text"][9:]
-                        if requested not in {*languages, "auto"}:
-                            continue
-                        instruction = ("For the next response use " + languages[requested] + ". Keep all prior incident context. Follow the language of subsequent spoken turns." if requested != "auto" else "Resume automatic language detection on every spoken turn. Keep all prior incident context.")
-                        await session.send_realtime_input(text=instruction + " Briefly acknowledge the language preference without taking any incident action.")
-                        await ws.send_json({"type":"language","language":requested})
                     elif data.get("text", "").startswith("confirm:"):
                         key = data["text"][8:]
                         if key in pending:
