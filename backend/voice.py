@@ -45,6 +45,12 @@ async def voice(ws: WebSocket):
     except Exception:
         await ws.close(code=1008)
         return
+    language = auth.get("language", "auto")
+    languages = {"ta":"Tamil (தமிழ்)", "kn":"Kannada (ಕನ್ನಡ)", "hi":"Hindi (हिन्दी)", "en":"English"}
+    if language not in {*languages, "auto"}:
+        await ws.close(code=1008)
+        return
+    language_rule = ("Reply in " + languages[language] + ". Do not translate the user into another language. " if language != "auto" else "Detect the language anew on every user turn and reply in that language. Tamil, Kannada, Hindi and English are equally supported. Never default to Kannada. ")
     pending = {}
     client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT","kriyavaani-ai"),
         location=os.getenv("GOOGLE_CLOUD_LOCATION","us-central1"),
@@ -53,7 +59,7 @@ async def voice(ws: WebSocket):
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(), tools=[tool],
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore"))),
-        system_instruction="You are KriyaVaani, an industrial incident reporting assistant. Respond in the user's language, including Kannada-English code switching. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. For explicit requests to report or escalate an issue, call propose_escalation to draft it. Explain the operator must confirm using the displayed button. Never claim an escalation was submitted before confirmation. Never claim to create work orders or control equipment. Keep replies short.")
+        system_instruction="You are KriyaVaani, an industrial incident reporting assistant. " + language_rule + " Preserve code switching and technical identifiers. Tamil and Kannada are distinct languages; never substitute one for the other. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. For explicit requests to report or escalate an issue, call propose_escalation to draft it. Explain the operator must confirm using the displayed button. Never claim an escalation was submitted before confirmation. Never claim to create work orders or control equipment. Keep replies short.")
     try:
         async with client.aio.live.connect(model=os.getenv("GEMINI_LIVE_MODEL","gemini-3.8-live"),config=config) as session:
             await ws.send_json({"type":"ready"})
