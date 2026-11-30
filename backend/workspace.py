@@ -139,3 +139,34 @@ def save_escalation(key,draft,user):
     record=dict(draft,reported_by=user["uid"],created_at=firestore.SERVER_TIMESTAMP)
     db().collection("decisions").document(key).create(record)
     return dict(draft,id=key)
+
+
+# Same-origin POST alternatives for development proxies that intercept
+# Authorization headers. Tokens are never included in URLs or logs.
+class BoardRequest(BaseModel):
+    token: str = Field(min_length=1,max_length=8192)
+
+class BoardUpdate(DecisionUpdate):
+    token: str = Field(min_length=1,max_length=8192)
+
+@router.post("/decisions/query")
+def board_query(body: BoardRequest):
+    try:
+        return decisions("Bearer "+body.token)
+    except HTTPException:
+        raise
+    except Exception:
+        import logging
+        logging.exception("Decision board query failed")
+        raise HTTPException(503,"Incident database unavailable; check server logs")
+
+@router.post("/decisions/{decision_id}/update")
+def board_update(decision_id: str, body: BoardUpdate):
+    try:
+        return update_decision(decision_id, DecisionUpdate(status=body.status,note=body.note), "Bearer "+body.token)
+    except HTTPException:
+        raise
+    except Exception:
+        import logging
+        logging.exception("Decision update failed")
+        raise HTTPException(503,"Incident update unavailable; check server logs")
