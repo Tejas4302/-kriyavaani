@@ -50,7 +50,7 @@ async def voice(ws: WebSocket):
     if language not in {*languages, "auto"}:
         await ws.close(code=1008)
         return
-    language_rule = ("Reply in " + languages[language] + ". Do not translate the user into another language. " if language != "auto" else "Detect the language anew on every user turn and reply in that language. Tamil, Kannada, Hindi and English are equally supported. Never default to Kannada. ")
+    language_rule = ("Initial language preference: " + languages[language] + ". This is only a starting hint, not a permanent restriction. " if language != "auto" else "") + "On EVERY user turn, identify the language of the latest spoken utterance independently of previous turns. Respond in that language even if the preceding conversation was in a different language. An explicit request to switch languages overrides previous preferences. Do not translate the user into Kannada. Retain the asset, incident and tool context across language switches. If uncertain, ask which language the user prefers. "
     pending = {}
     client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT","kriyavaani-ai"),
         location=os.getenv("GOOGLE_CLOUD_LOCATION","us-central1"),
@@ -72,6 +72,13 @@ async def voice(ws: WebSocket):
                         if len(data["bytes"]) > 64000:
                             raise ValueError("Audio frame too large")
                         await session.send_realtime_input(audio=types.Blob(data=data["bytes"],mime_type="audio/pcm;rate=16000"))
+                    elif data.get("text", "").startswith("language:"):
+                        requested = data["text"][9:]
+                        if requested not in {*languages, "auto"}:
+                            continue
+                        instruction = ("For the next response use " + languages[requested] + ". Keep all prior incident context. Follow the language of subsequent spoken turns." if requested != "auto" else "Resume automatic language detection on every spoken turn. Keep all prior incident context.")
+                        await session.send_realtime_input(text=instruction + " Briefly acknowledge the language preference without taking any incident action.")
+                        await ws.send_json({"type":"language","language":requested})
                     elif data.get("text", "").startswith("confirm:"):
                         key = data["text"][8:]
                         if key in pending:
