@@ -8,12 +8,15 @@ from fastapi.responses import FileResponse
 from google import genai
 from google.genai import types
 from main import asset_context
+from workspace import router, identity, draft_escalation, save_escalation
+from uuid import uuid4
 
 app = FastAPI(title="KriyaVaani Voice")
+app.include_router(router)
 tool = types.Tool(function_declarations=[types.FunctionDeclaration(
     name="get_asset_context", description="Get current synthetic industrial asset telemetry, history, SOP and inventory.",
     parameters=types.Schema(type=types.Type.OBJECT, properties={"asset_id":types.Schema(type=types.Type.STRING)}, required=["asset_id"])
-)])
+), types.FunctionDeclaration(name="propose_escalation", description="Draft an incident escalation for operator review, never submit it yourself.", parameters=types.Schema(type=types.Type.OBJECT, properties={"asset_id":types.Schema(type=types.Type.STRING),"category":types.Schema(type=types.Type.STRING,enum=["maintenance","quality","safety","production","inventory"]),"summary":types.Schema(type=types.Type.STRING)},required=["asset_id","category","summary"]))])
 
 @app.get("/")
 def index():
@@ -36,13 +39,21 @@ async def voice(ws: WebSocket):
         await ws.close(code=1008)
         return
     await ws.accept()
+    try:
+        auth = await asyncio.wait_for(ws.receive_json(), timeout=15)
+        user = await asyncio.to_thread(identity, auth.get("token",""))
+    except Exception:
+        await ws.close(code=1008)
+        return
+    pending = {}
     client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT","kriyavaani-ai"),
         location=os.getenv("GOOGLE_CLOUD_LOCATION","us-central1"),
         http_options=types.HttpOptions(api_version="v1beta1"))
     config = types.LiveConnectConfig(response_modalities=["AUDIO"],
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(), tools=[tool],
-        system_instruction="You are KriyaVaani, a read-only industrial demo assistant. Respond in the user's language, including Kannada-English code switching. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. Never claim to create work orders or control equipment. Keep replies short.")
+        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore"))),
+        system_instruction="You are KriyaVaani, an industrial incident reporting assistant. Respond in the user's language, including Kannada-English code switching. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. For explicit requests to report or escalate an issue, call propose_escalation to draft it. Explain the operator must confirm using the displayed button. Never claim an escalation was submitted before confirmation. Never claim to create work orders or control equipment. Keep replies short.")
     try:
         async with client.aio.live.connect(model=os.getenv("GEMINI_LIVE_MODEL","gemini-3.8-live"),config=config) as session:
             await ws.send_json({"type":"ready"})
@@ -55,6 +66,12 @@ async def voice(ws: WebSocket):
                         if len(data["bytes"]) > 64000:
                             raise ValueError("Audio frame too large")
                         await session.send_realtime_input(audio=types.Blob(data=data["bytes"],mime_type="audio/pcm;rate=16000"))
+                    elif data.get("text", "").startswith("confirm:"):
+                        key = data["text"][8:]
+                        if key in pending:
+                            result = await asyncio.to_thread(save_escalation, key, pending[key], user)
+                            pending.pop(key, None)
+                            await ws.send_json({"type":"submitted","data":result})
                     elif data.get("text") == "end":
                         await session.send_realtime_input(audio_stream_end=True)
             async def downstream():
@@ -63,13 +80,19 @@ async def voice(ws: WebSocket):
                         if msg.tool_call:
                             responses=[]
                             for call in msg.tool_call.function_calls:
-                                await ws.send_json({"type":"tool","text":call.name})
                                 try:
-                                    if call.name != "get_asset_context":
+                                    if call.name == "get_asset_context":
+                                        result=await asyncio.to_thread(asset_context, call.args["asset_id"])
+                                        result=json.loads(json.dumps(result,default=str))
+                                    elif call.name == "propose_escalation":
+                                        draft=await asyncio.to_thread(draft_escalation, **call.args)
+                                        key=uuid4().hex
+                                        pending.clear()
+                                        pending[key]=draft
+                                        await ws.send_json({"type":"draft","data":dict(draft,id=key)})
+                                        result={"status":"awaiting_operator_confirmation","poc":draft["poc"]}
+                                    else:
                                         raise ValueError("Unknown tool")
-                                    result=await asyncio.to_thread(asset_context, call.args["asset_id"])
-                                    result=json.loads(json.dumps(result,default=str))
-                                    await ws.send_json({"type":"context","data":result})
                                 except Exception:
                                     result={"error":"Asset context unavailable; ask for asset ID or retry."}
                                 responses.append(types.FunctionResponse(id=call.id,name=call.name,response={"result":result}))
