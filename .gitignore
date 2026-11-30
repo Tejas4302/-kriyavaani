@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# KriyaVaani local secrets and build output
+.env.*
+!.env.example
+*.pem
+*service-account*.json
+node_modules/
+.next/
+*.wav
+*.pcm
