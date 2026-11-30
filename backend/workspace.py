@@ -1,4 +1,9 @@
 import os
+import json
+import urllib.request
+import urllib.error
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from functools import lru_cache
 from fastapi import APIRouter, HTTPException, Header
 import firebase_admin
@@ -31,6 +36,34 @@ def identity(token):
 @router.get("/config")
 def config():
     return {"apiKey":os.getenv("FIREBASE_WEB_API_KEY","")}
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3,max_length=254)
+    password: str = Field(min_length=1,max_length=1024)
+
+@router.post("/login")
+def login(body: LoginRequest):
+    key=os.getenv("FIREBASE_WEB_API_KEY","")
+    if not key:
+        raise HTTPException(503,"Firebase configuration missing")
+    request=urllib.request.Request(
+        "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+key,
+        data=json.dumps({"email":body.email,"password":body.password,"returnSecureToken":True}).encode(),
+        headers={"Content-Type":"application/json"},method="POST")
+    try:
+        with urllib.request.urlopen(request,timeout=15) as response:
+            result=json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code==429:
+            raise HTTPException(429,"Too many login attempts. Try again later.")
+        if exc.code==400:
+            raise HTTPException(401,"Invalid email or password, or account disabled")
+        raise HTTPException(502,"Firebase authentication rejected the request")
+    except (OSError,ValueError):
+        raise HTTPException(502,"Firebase authentication unavailable")
+    token=result.get("idToken","")
+    user=identity(token)
+    return JSONResponse({"idToken":token,"user":user},headers={"Cache-Control":"no-store"})
 
 def bearer(value):
     return identity(value.removeprefix("Bearer ") if value.startswith("Bearer ") else "")
