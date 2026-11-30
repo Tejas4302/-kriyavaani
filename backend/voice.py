@@ -23,7 +23,16 @@ def index():
 async def voice(ws: WebSocket):
     origin = ws.headers.get("origin", "")
     host = ws.headers.get("host", "")
-    if origin not in {"https://" + host, "http://" + host}:
+    allowed = {"https://" + host, "http://" + host}
+    preview_host = os.getenv("WEB_HOST", "")
+    if preview_host:
+        allowed.add("https://" + os.getenv("PORT", "8080") + "-" + preview_host)
+    explicit = os.getenv("KRIYAVAANI_ALLOWED_ORIGIN", "").strip().rstrip("/")
+    if explicit:
+        allowed.add(explicit)
+    if origin not in allowed:
+        import logging
+        logging.warning("WebSocket origin rejected: origin=%r host=%r", origin, host)
         await ws.close(code=1008)
         return
     await ws.accept()
