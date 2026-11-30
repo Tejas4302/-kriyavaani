@@ -1,0 +1,102 @@
+"""Local, read-only browser voice prototype. Do not expose publicly."""
+import asyncio
+import json
+import os
+from pathlib import Path
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from google import genai
+from google.genai import types
+from main import asset_context
+
+app = FastAPI(title="KriyaVaani Voice")
+tool = types.Tool(function_declarations=[types.FunctionDeclaration(
+    name="get_asset_context", description="Get current synthetic industrial asset telemetry, history, SOP and inventory.",
+    parameters=types.Schema(type=types.Type.OBJECT, properties={"asset_id":types.Schema(type=types.Type.STRING)}, required=["asset_id"])
+)])
+
+@app.get("/")
+def index():
+    return FileResponse(Path(__file__).parent / "voice.html")
+
+@app.websocket("/voice")
+async def voice(ws: WebSocket):
+    origin = ws.headers.get("origin", "")
+    host = ws.headers.get("host", "")
+    if origin not in {"https://" + host, "http://" + host}:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT","kriyavaani-ai"),
+        location=os.getenv("GOOGLE_CLOUD_LOCATION","us-central1"),
+        http_options=types.HttpOptions(api_version="v1beta1"))
+    config = types.LiveConnectConfig(response_modalities=["AUDIO"],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(), tools=[tool],
+        system_instruction="You are KriyaVaani, a read-only industrial demo assistant. Respond in the user's language, including Kannada-English code switching. Always query get_asset_context for asset questions. Never invent records or diagnose current faults from past history. Escalate to qualified staff. Never claim to create work orders or control equipment. Keep replies short.")
+    try:
+        async with client.aio.live.connect(model=os.getenv("GEMINI_LIVE_MODEL","gemini-3.8-live"),config=config) as session:
+            await ws.send_json({"type":"ready"})
+            async def upstream():
+                while True:
+                    data = await ws.receive()
+                    if data["type"] == "websocket.disconnect":
+                        return
+                    if data.get("bytes"):
+                        if len(data["bytes"]) > 64000:
+                            raise ValueError("Audio frame too large")
+                        await session.send_realtime_input(audio=types.Blob(data=data["bytes"],mime_type="audio/pcm;rate=16000"))
+                    elif data.get("text") == "end":
+                        await session.send_realtime_input(audio_stream_end=True)
+            async def downstream():
+                while True:
+                    async for msg in session.receive():
+                        if msg.tool_call:
+                            responses=[]
+                            for call in msg.tool_call.function_calls:
+                                await ws.send_json({"type":"tool","text":call.name})
+                                try:
+                                    if call.name != "get_asset_context":
+                                        raise ValueError("Unknown tool")
+                                    result=await asyncio.to_thread(asset_context, call.args["asset_id"])
+                                    result=json.loads(json.dumps(result,default=str))
+                                    await ws.send_json({"type":"context","data":result})
+                                except Exception:
+                                    result={"error":"Asset context unavailable; ask for asset ID or retry."}
+                                responses.append(types.FunctionResponse(id=call.id,name=call.name,response={"result":result}))
+                            await session.send_tool_response(function_responses=responses)
+                        c=msg.server_content
+                        if c:
+                            if c.interrupted:
+                                await ws.send_json({"type":"interrupt"})
+                            if c.input_transcription:
+                                await ws.send_json({"type":"user","text":c.input_transcription.text or ""})
+                            if c.output_transcription:
+                                await ws.send_json({"type":"assistant","text":c.output_transcription.text or ""})
+                        if msg.data:
+                            await ws.send_bytes(msg.data)
+                        if c and c.turn_complete:
+                            await ws.send_json({"type":"turn_complete"})
+            tasks=[asyncio.create_task(upstream()),asyncio.create_task(downstream())]
+            try:
+                done,_=await asyncio.wait(tasks,timeout=300,return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks,return_exceptions=True)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        import logging
+        logging.exception("Voice session failed")
+        try:
+            await ws.send_json({"type":"error","text":"Voice session failed; inspect server terminal."})
+        except Exception:
+            pass
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
