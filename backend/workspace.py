@@ -10,9 +10,14 @@ import firebase_admin
 from firebase_admin import auth
 from google.cloud import firestore
 from main import db, asset_status
+from google.cloud.firestore_v1.base_query import FieldFilter
+from typing import Literal
 
 router = APIRouter()
 POCS = {"maintenance":"Maintenance shift lead", "quality":"Quality lead", "safety":"EHS duty officer", "production":"Production supervisor", "inventory":"Stores lead"}
+
+def resolver_uids(category):
+    return [x.strip() for x in os.getenv("KRIYAVAANI_RESOLVER_"+category.upper()+"_UIDS","").split(",") if x.strip()]
 
 @lru_cache
 def firebase_app():
@@ -28,10 +33,11 @@ def identity(token):
     uid=claims["uid"]
     operators=set(os.getenv("KRIYAVAANI_OPERATOR_UIDS","").split(","))
     supervisors=set(os.getenv("KRIYAVAANI_SUPERVISOR_UIDS","").split(","))
-    role="supervisor" if uid in supervisors else "operator" if uid in operators else None
+    resolver_category=next((category for category in POCS if uid in resolver_uids(category)),None)
+    role="supervisor" if uid in supervisors else "resolver" if resolver_category else "operator" if uid in operators else None
     if not role:
         raise HTTPException(403,"Account not provisioned")
-    return {"uid":uid,"role":role}
+    return {"uid":uid,"role":role,"category":resolver_category if role=="resolver" else None}
 
 @router.get("/config")
 def config():
@@ -75,9 +81,53 @@ def me(authorization: str=Header(default="")):
 @router.get("/decisions")
 def decisions(authorization: str=Header(default="")):
     user=bearer(authorization)
-    if user["role"]!="supervisor":
-        raise HTTPException(403,"Supervisor access required")
-    return [dict(d.to_dict(),id=d.id) for d in db().collection("decisions").limit(100).stream()]
+    query=db().collection("decisions")
+    if user["role"]=="operator":
+        query=query.where(filter=FieldFilter("reported_by","==",user["uid"]))
+    elif user["role"]=="resolver":
+        query=query.where(filter=FieldFilter("category","==",user["category"]))
+    rows=[]
+    for doc in query.limit(100).stream():
+        row=doc.to_dict()
+        rows.append({k:row.get(k) for k in ("asset_id","category","summary","poc","status","created_at","updated_at","resolution_note","assigned_uid")} | {"id":doc.id})
+    return rows
+
+class DecisionUpdate(BaseModel):
+    status: Literal["acknowledged","in_progress","resolved","closed"]
+    note: str = Field(default="",max_length=1000)
+
+@router.patch("/decisions/{decision_id}")
+def update_decision(decision_id: str, body: DecisionUpdate, authorization: str=Header(default="")):
+    user=bearer(authorization)
+    if user["role"]=="operator":
+        raise HTTPException(403,"Read-only incident tracking")
+    client=db()
+    ref=client.collection("decisions").document(decision_id)
+    audit=client.collection("decision_audit").document()
+    transitions={"open":"acknowledged","acknowledged":"in_progress","in_progress":"resolved","resolved":"closed"}
+    @firestore.transactional
+    def apply(tx):
+        snap=ref.get(transaction=tx)
+        if not snap.exists:
+            raise HTTPException(404,"Incident not found")
+        row=snap.to_dict()
+        if user["role"]=="resolver" and row.get("category")!=user["category"]:
+            raise HTTPException(403,"Not assigned to your team")
+        if body.status=="closed" and user["role"]!="supervisor":
+            raise HTTPException(403,"Only supervisors can close incidents")
+        if transitions.get(row.get("status"))!=body.status:
+            raise HTTPException(409,"Invalid status transition")
+        if body.status=="resolved" and not body.note.strip():
+            raise HTTPException(400,"Resolution note required")
+        changes={"status":body.status,"updated_at":firestore.SERVER_TIMESTAMP}
+        if body.status=="acknowledged" and user["role"]=="resolver":
+            changes["assigned_uid"]=user["uid"]
+        if body.status=="resolved":
+            changes["resolution_note"]=body.note.strip()
+        tx.update(ref,changes)
+        tx.create(audit,{"decision_id":decision_id,"actor_uid":user["uid"],"from_status":row.get("status"),"to_status":body.status,"note":body.note.strip(),"created_at":firestore.SERVER_TIMESTAMP})
+        return {"id":decision_id,"status":body.status}
+    return apply(client.transaction())
 
 def draft_escalation(asset_id,category,summary):
     asset=asset_status(asset_id)
